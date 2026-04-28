@@ -4,15 +4,17 @@ ads_to_html.py  —  Convert a NASA ADS BibTeX export to a formatted HTML
                    citation list.
 
 Usage:
-    python ads_to_html.py input.bib [output.html]
+    python ads_to_html.py [--bold 'First Last'] INPUT.bib [OUTPUT.html]
 
-If output.html is omitted the file is written alongside the input with a
-.html extension.
+If OUTPUT.html is omitted the file is written alongside the input with a
+.html extension.  Use --bold (repeatable) to specify which author names
+should be rendered in bold; defaults to Gregory Green, Xiangyu Zhang,
+Taavet Kalda, and Soumavo Ghosh.
 """
 
+import argparse
 import html
 import re
-import sys
 from calendar import month_abbr
 from pathlib import Path
 
@@ -23,15 +25,6 @@ from pylatexenc.latex2text import LatexNodes2Text
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-
-# Authors whose names must always be shown and rendered in bold.
-# Format: "FirstName LastName"  (middle names ignored in matching).
-BOLD_AUTHORS = [
-    "Gregory Green",
-    "Xiangyu Zhang",
-    "Taavet Kalda",
-    "Soumavo Ghosh",
-]
 
 # Map from ADS journal macros / known strings → display names.
 JOURNAL_MAP = {
@@ -97,13 +90,50 @@ def _abbreviate(first_middle: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Title rendering with superscript support
+# ---------------------------------------------------------------------------
+
+# Sentinel that survives pylatexenc processing (plain ASCII, no LaTeX meaning)
+_SUP_OPEN  = "\x00SUPOPEN\x00"
+_SUP_CLOSE = "\x00SUPCLOSE\x00"
+
+# Matches $^{content}$ or $^c$ (single-char un-braced) from inline math
+_RE_MATH_SUP   = re.compile(r"\$\^\{([^}]*)\}\$|\$\^([^$\s])\$")
+# Matches ^{content} outside dollar signs (rare in ADS but possible)
+_RE_BARE_SUP   = re.compile(r"(?<!\\)\^\{([^}]*)\}")
+
+
+def _render_title(raw: str) -> str:
+    """Decode LaTeX in a title string and return an HTML-safe string.
+    Superscripts encoded as $^{...}$ or ^{...} are converted to <sup>.</sup>.
+    """
+    if not raw:
+        return ""
+    s = raw
+    # Replace superscript patterns with sentinels before LaTeX decoding so
+    # that pylatexenc doesn't mangle the caret.
+    def _math_sup_repl(m):
+        content = m.group(1) if m.group(1) is not None else m.group(2)
+        return _SUP_OPEN + content + _SUP_CLOSE
+    s = _RE_MATH_SUP.sub(_math_sup_repl, s)
+    s = _RE_BARE_SUP.sub(lambda m: _SUP_OPEN + m.group(1) + _SUP_CLOSE, s)
+    # Decode remaining LaTeX
+    s = _decode_latex(s)
+    # HTML-escape the whole string (sentinels are plain ASCII, safe to escape)
+    s = html.escape(s)
+    # Restore superscript tags (sentinels contain no HTML-special chars)
+    s = s.replace(_SUP_OPEN, "<sup>").replace(_SUP_CLOSE, "</sup>")
+    return s
+
+
+# ---------------------------------------------------------------------------
 # Author data structure
 # ---------------------------------------------------------------------------
 
 class Author:
     """Represents one parsed author."""
 
-    def __init__(self, raw: str):
+    def __init__(self, raw: str, bold_authors: list):
         self.is_group = False   # True for "Gaia Collaboration"-style tokens
         self.last = ""
         self.first_abbrev = "" # abbreviated first+middle
@@ -124,14 +154,15 @@ class Author:
         self.first_abbrev = _abbreviate(first_middle) if first_middle else ""
 
         if self.first_abbrev:
-            self.display = f"{self.last}, {self.first_abbrev}"
+            self.display = f"{self.first_abbrev} {self.last}"
         else:
             self.display = self.last
 
-        # Bold check: compare last name and first initial to each entry in
-        # BOLD_AUTHORS, ignoring middle names.
-        for bold_entry in BOLD_AUTHORS:
+        # Bold check: compare last name and first initial, ignoring middle names.
+        for bold_entry in bold_authors:
             parts = bold_entry.split()
+            if len(parts) < 2:
+                continue
             bold_first = parts[0]
             bold_last = " ".join(parts[1:])
             first_initial = self.first_abbrev[0] if self.first_abbrev else ""
@@ -252,9 +283,8 @@ def _resolve_journal(raw: str) -> str:
 
 _MONTH_NUM = {name.lower(): num for num, name in enumerate(month_abbr) if name}
 
-def _render_entry(entry: dict) -> str:
+def _render_entry(entry: dict, bold_authors: list) -> str:
     raw_authors = entry.get("author", "")
-    title       = _decode_latex(entry.get("title", ""))
     journal_raw = entry.get("journal", "")
     year        = entry.get("year", "")
     doi         = entry.get("doi", "").strip()
@@ -262,7 +292,7 @@ def _render_entry(entry: dict) -> str:
 
     # --- Authors ---
     author_tokens = [a.strip() for a in raw_authors.split(" and ") if a.strip()]
-    authors = [Author(t) for t in author_tokens]
+    authors = [Author(t, bold_authors) for t in author_tokens]
     items = _shorten_authors(authors)
     author_html = _render_authors(items)
 
@@ -278,10 +308,8 @@ def _render_entry(entry: dict) -> str:
         year_label = "(<i>submitted</i>)"
     else:
         year_label = f"({html.escape(year)})"
-    # Re-read journal_raw in case it was updated above (already done in-place)
-
     # --- Title ---
-    title_html = html.escape(title)
+    title_html = _render_title(entry.get("title", ""))
 
     # --- Journal ---
     journal_display = _resolve_journal(journal_raw)
@@ -326,12 +354,39 @@ def _sort_key(entry: dict):
 # ---------------------------------------------------------------------------
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: ads_to_html.py input.bib [output.html]", file=sys.stderr)
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description="Convert a NASA ADS BibTeX export to a formatted HTML citation list."
+    )
+    parser.add_argument(
+        "input_bib",
+        metavar="INPUT.bib",
+        type=Path,
+        help="BibTeX file exported from NASA ADS",
+    )
+    parser.add_argument(
+        "output_html",
+        metavar="OUTPUT.html",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="Output HTML file (default: same name as input with .html extension)",
+    )
+    parser.add_argument(
+        "--bold",
+        metavar="'First Last'",
+        action="append",
+        dest="bold_authors",
+        default=None,
+        help=(
+            "Author to render in bold (can be repeated). "
+            "Format: 'FirstName LastName' — middle names are ignored."
+        ),
+    )
+    args = parser.parse_args()
 
-    bib_path = Path(sys.argv[1])
-    out_path = Path(sys.argv[2]) if len(sys.argv) >= 3 else bib_path.with_suffix(".html")
+    bib_path = args.input_bib
+    out_path = args.output_html if args.output_html is not None else bib_path.with_suffix(".html")
+    bold_authors = args.bold_authors if args.bold_authors is not None else []
 
     # --- Parse ---
     # Do NOT use convert_to_unicode: it corrupts ADS journal macros like \aap
@@ -347,7 +402,7 @@ def main():
     entries.sort(key=_sort_key, reverse=True)
 
     # --- Render ---
-    li_items = "\n  ".join(_render_entry(e) for e in entries)
+    li_items = "\n  ".join(_render_entry(e, bold_authors) for e in entries)
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
