@@ -81,9 +81,16 @@ def _abbreviate(first_middle: str) -> str:
     tokens = first_middle.split()
     abbreviated = []
     for tok in tokens:
-        # Already abbreviated (e.g. "M." or "A.")
+        # Already abbreviated single letter (e.g. "M." or "A.")
         if re.fullmatch(r"[A-Za-z]\.", tok):
             abbreviated.append(tok)
+        elif "-" in tok:
+            # Hyphenated given name, e.g. "Hans-Walter" → "H.-W."
+            parts = tok.split("-")
+            abbreviated.append("-".join(
+                p[0].upper() + "." if not re.fullmatch(r"[A-Za-z]\.", p) else p
+                for p in parts if p
+            ))
         else:
             abbreviated.append(tok[0].upper() + ".")
     return " ".join(abbreviated)
